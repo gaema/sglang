@@ -2812,31 +2812,10 @@ def delete_directory(dirpath):
 prometheus_multiproc_dir: tempfile.TemporaryDirectory
 
 
-def prometheus_multiproc_parent() -> Optional[str]:
-    """Where a server's prometheus multiprocess directory is created by default.
-
-    Not the system temp dir. prometheus_client keeps every process's live
-    counters and gauges in mmapped ``*.db`` files there, and on a tmpfs ``/tmp``
-    a write through the mapping never updates the file's times. An age-based
-    temp cleaner (systemd-tmpfiles' stock ``q /tmp 1777 root root 10d``)
-    therefore deletes them from under a server that has run that long: the
-    processes keep writing to the unlinked inodes, and ``/metrics``, which globs
-    the directory, silently loses every counter and gauge (only a histogram
-    file that happened to grow keeps a fresh mtime and survives).
-
-    ``$XDG_RUNTIME_DIR`` is per-user, local and never aged; without one, a cache
-    dir under the user's home. ``None`` (no usable dir) falls back to the
-    system temp dir, the old behaviour.
-    """
-    run = os.environ.get("XDG_RUNTIME_DIR")
-    if run and os.path.isdir(run) and os.access(run, os.W_OK | os.X_OK):
-        return run
-    cache = os.path.join(os.path.expanduser("~"), ".cache", "sglang", "prometheus")
-    try:
-        os.makedirs(cache, exist_ok=True)
-    except OSError:
-        return None
-    return cache if os.access(cache, os.W_OK | os.X_OK) else None
+from sglang.srt.utils.prometheus_dir import (  # noqa: E402
+    make_default_multiproc_dir,
+    prometheus_multiproc_parent,
+)
 
 
 def set_prometheus_multiproc_dir():
@@ -2852,9 +2831,9 @@ def set_prometheus_multiproc_dir():
             dir=os.environ["PROMETHEUS_MULTIPROC_DIR"]
         )
     else:
-        prometheus_multiproc_dir = tempfile.TemporaryDirectory(
-            prefix="sglang-prometheus-", dir=prometheus_multiproc_parent()
-        )
+        # Not the system temp dir (an age-based cleaner deletes live metric
+        # files there): see sglang.srt.utils.prometheus_dir.
+        prometheus_multiproc_dir = make_default_multiproc_dir("sglang-prometheus-")
         os.environ["PROMETHEUS_MULTIPROC_DIR"] = prometheus_multiproc_dir.name
     logger.debug(f"PROMETHEUS_MULTIPROC_DIR: {os.environ['PROMETHEUS_MULTIPROC_DIR']}")
 
