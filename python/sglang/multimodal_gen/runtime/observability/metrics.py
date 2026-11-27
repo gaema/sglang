@@ -21,11 +21,11 @@ def configure_metrics() -> None:
     """Set the multiprocess directory before importing Prometheus or spawning."""
     global _multiproc_dir
     if "PROMETHEUS_MULTIPROC_DIR" not in os.environ:
-        # Not the system temp dir: an age-based cleaner deletes a long-running
-        # server's live metric files there (see sglang.srt.utils.prometheus_dir).
-        from sglang.srt.utils.prometheus_dir import make_default_multiproc_dir
+        # Locked against age-based temp cleaning while this server lives
+        # (see sglang.srt.utils.prometheus_dir).
+        from sglang.srt.utils.prometheus_dir import LockedTemporaryDirectory
 
-        _multiproc_dir = make_default_multiproc_dir("sglang-diffusion-metrics-")
+        _multiproc_dir = LockedTemporaryDirectory(prefix="sglang-diffusion-metrics-")
         os.environ["PROMETHEUS_MULTIPROC_DIR"] = _multiproc_dir.name
 
 

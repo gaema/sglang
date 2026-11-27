@@ -2812,10 +2812,7 @@ def delete_directory(dirpath):
 prometheus_multiproc_dir: tempfile.TemporaryDirectory
 
 
-from sglang.srt.utils.prometheus_dir import (  # noqa: E402
-    make_default_multiproc_dir,
-    prometheus_multiproc_parent,
-)
+from sglang.srt.utils.prometheus_dir import LockedTemporaryDirectory  # noqa: E402
 
 
 def set_prometheus_multiproc_dir():
@@ -2831,9 +2828,9 @@ def set_prometheus_multiproc_dir():
             dir=os.environ["PROMETHEUS_MULTIPROC_DIR"]
         )
     else:
-        # Not the system temp dir (an age-based cleaner deletes live metric
-        # files there): see sglang.srt.utils.prometheus_dir.
-        prometheus_multiproc_dir = make_default_multiproc_dir("sglang-prometheus-")
+        # Locked against age-based temp cleaning while this server lives
+        # (see sglang.srt.utils.prometheus_dir).
+        prometheus_multiproc_dir = LockedTemporaryDirectory()
         os.environ["PROMETHEUS_MULTIPROC_DIR"] = prometheus_multiproc_dir.name
     logger.debug(f"PROMETHEUS_MULTIPROC_DIR: {os.environ['PROMETHEUS_MULTIPROC_DIR']}")
 

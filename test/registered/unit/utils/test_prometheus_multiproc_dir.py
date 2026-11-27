@@ -1,15 +1,18 @@
-"""Unit tests for the default prometheus multiprocess directory
-(srt/utils/prometheus_dir.py, used by srt/utils/common.py and the diffusion runtime).
+"""Unit tests for the prometheus multiprocess directory lock
+(srt/utils/prometheus_dir.py, used by srt/utils/common.py and the diffusion
+runtime).
 
-A long-running server's live metric files must live where nothing deletes them
-under it -- not the aged system temp dir, not the logout-removed
-$XDG_RUNTIME_DIR -- and a server that died without cleanup must not leave its
-directory behind forever. No server, no model loading.
+A long-running server's live metric files sit in the system temp dir, where an
+age-based cleaner would delete them and /metrics would silently lose every
+counter and gauge. The server holds a BSD lock on the directory, which
+systemd-tmpfiles' aging skips; a dead server's directory holds none and is
+still cleaned. No server, no model loading.
 """
 
+import fcntl
 import os
+import shutil
 import subprocess
-import sys
 import tempfile
 import time
 import unittest
@@ -22,171 +25,119 @@ from sglang.test.test_utils import CustomTestCase
 register_cpu_ci(1.0, "base-a-test-cpu")
 
 
-class TestPrometheusMultiprocDir(CustomTestCase):
+def _locked_by_someone(path):
+    """True if another open file description holds a flock on ``path``."""
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        return True
+    finally:
+        os.close(fd)
+    return False
+
+
+def _open_fds():
+    return len(os.listdir("/proc/self/fd"))
+
+
+class TestLockedTemporaryDirectory(CustomTestCase):
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self._tmp.cleanup)
         self.root = self._tmp.name
+
+    def test_locked_while_alive_released_on_cleanup(self):
+        d = prometheus_dir.LockedTemporaryDirectory(dir=self.root)
+        self.assertTrue(_locked_by_someone(d.name))
+        d.cleanup()
+        self.assertFalse(os.path.exists(d.name))
+
+    def test_cleanup_closes_the_lock_fd(self):
+        before = _open_fds()
+        for _ in range(20):
+            prometheus_dir.LockedTemporaryDirectory(dir=self.root).cleanup()
+        self.assertEqual(_open_fds(), before)
+
+    def test_garbage_collected_dir_releases_and_removes(self):
+        before = _open_fds()
+        d = prometheus_dir.LockedTemporaryDirectory(dir=self.root)
+        name = d.name
+        del d
+        self.assertFalse(os.path.exists(name))
+        self.assertEqual(_open_fds(), before)
+
+    def test_lock_failure_never_raises(self):
+        with mock.patch.object(
+            prometheus_dir.fcntl, "flock", side_effect=OSError("no locks here")
+        ):
+            d = prometheus_dir.LockedTemporaryDirectory(dir=self.root)
+        try:
+            self.assertTrue(os.path.isdir(d.name))
+        finally:
+            d.cleanup()
+
+    @unittest.skipUnless(shutil.which("systemd-tmpfiles"), "systemd-tmpfiles absent")
+    def test_tmpfiles_aging_skips_locked_dir_and_cleans_unlocked(self):
+        # Both dirs and their metric files look ten days old by mtime (the
+        # aging below reads only mtime, since ctime cannot be set back).
+        live = prometheus_dir.LockedTemporaryDirectory(dir=self.root)
+        self.addCleanup(live.cleanup)
+        dead = os.path.join(self.root, "dead")
+        os.mkdir(dead)
+        old = time.time() - 10 * 86400
+        for d in (live.name, dead):
+            f = os.path.join(d, "counter_1.db")
+            open(f, "w").close()
+            os.utime(f, (old, old))
+            os.utime(d, (old, old))
+        cfg = os.path.join(self.root, "aging.conf")
+        with open(cfg, "w") as f:
+            f.write(f"d {self.root} - - - mM:1h\n")
+        out = subprocess.run(
+            ["systemd-tmpfiles", "--clean", cfg], capture_output=True, text=True
+        )
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertFalse(os.path.exists(dead), "an unlocked aged dir must be cleaned")
+        self.assertTrue(
+            os.path.exists(os.path.join(live.name, "counter_1.db")),
+            "a locked dir and its metric files must survive aging",
+        )
+
+
+class TestSetPrometheusMultiprocDir(CustomTestCase):
+    def setUp(self):
         saved = getattr(common, "prometheus_multiproc_dir", None)
         self.addCleanup(setattr, common, "prometheus_multiproc_dir", saved)
 
     def _env(self, **kw):
-        env = {
-            k: v
-            for k, v in os.environ.items()
-            if k not in ("XDG_RUNTIME_DIR", "XDG_CACHE_HOME", "PROMETHEUS_MULTIPROC_DIR")
-        }
+        env = {k: v for k, v in os.environ.items() if k != "PROMETHEUS_MULTIPROC_DIR"}
         env.update(kw)
         return mock.patch.dict(os.environ, env, clear=True)
 
-    def _parent(self):
-        return os.path.join(self.root, ".cache", "sglang", "prometheus")
-
-    # --- where the parent is
-
-    def test_home_cache_is_the_parent(self):
-        with self._env(HOME=self.root):
-            got = prometheus_dir.prometheus_multiproc_parent()
-        self.assertEqual(got, self._parent())
-        self.assertTrue(os.path.isdir(got))
-
-    def test_runtime_dir_is_not_used(self):
-        # $XDG_RUNTIME_DIR is removed at the user's last logout.
-        run = os.path.join(self.root, "run")
-        os.mkdir(run)
-        with self._env(XDG_RUNTIME_DIR=run, HOME=self.root):
-            self.assertEqual(prometheus_dir.prometheus_multiproc_parent(), self._parent())
-
-    def test_xdg_cache_home_honoured(self):
-        cache = os.path.join(self.root, "xc")
-        with self._env(XDG_CACHE_HOME=cache, HOME=self.root):
-            self.assertEqual(
-                prometheus_dir.prometheus_multiproc_parent(),
-                os.path.join(cache, "sglang", "prometheus"),
-            )
-
-    def test_unwritable_falls_back_to_none(self):
-        # HOME is a regular file, so the cache dir cannot be made: the caller then
-        # gets the system temp dir (the old behaviour), never an exception.
-        home = os.path.join(self.root, "file")
-        open(home, "w").close()
-        with self._env(HOME=home):
-            self.assertIsNone(prometheus_dir.prometheus_multiproc_parent())
-
-    def test_common_reexports_parent(self):
-        self.assertIs(common.prometheus_multiproc_parent, prometheus_dir.prometheus_multiproc_parent)
-
-    # --- set_prometheus_multiproc_dir
-
-    def test_default_dir_is_under_cache_and_locked(self):
-        with self._env(HOME=self.root):
+    def test_default_dir_is_in_temp_and_locked(self):
+        with self._env():
             common.set_prometheus_multiproc_dir()
             d = os.environ["PROMETHEUS_MULTIPROC_DIR"]
         try:
-            self.assertEqual(os.path.dirname(d), self._parent())
-            self.assertTrue(os.path.basename(d).startswith("sglang-prometheus-"))
-            self.assertTrue(os.path.isfile(os.path.join(d, prometheus_dir.OWNER_LOCK)))
-            # its own live lock keeps a sweep from removing it
-            self.assertEqual(prometheus_dir.sweep_stale(self._parent()), 0)
-            self.assertTrue(os.path.isdir(d))
+            self.assertEqual(os.path.dirname(d), tempfile.gettempdir())
+            self.assertEqual(d, common.prometheus_multiproc_dir.name)
+            self.assertTrue(_locked_by_someone(d))
         finally:
             common.prometheus_multiproc_dir.cleanup()
 
     def test_user_dir_still_honoured(self):
-        user = os.path.join(self.root, "user")
-        os.mkdir(user)
-        with self._env(PROMETHEUS_MULTIPROC_DIR=user, HOME=self.root):
+        with tempfile.TemporaryDirectory() as user, self._env(
+            PROMETHEUS_MULTIPROC_DIR=user
+        ):
             common.set_prometheus_multiproc_dir()
-        try:
-            self.assertEqual(os.path.dirname(common.prometheus_multiproc_dir.name), user)
-        finally:
-            common.prometheus_multiproc_dir.cleanup()
-
-    # --- the stale-dir sweep
-
-    def _dead_owner_dir(self, prefix="sglang-prometheus-"):
-        """A dir made and locked by a process that then died without cleanup."""
-        code = (
-            "import os, sys; from sglang.srt.utils import prometheus_dir as p;"
-            f"t = p.make_default_multiproc_dir({prefix!r});"
-            "open(os.path.join(t.name, 'counter_1.db'), 'w').close();"
-            "print(t.name, flush=True); os._exit(0)"  # no cleanup ran
-        )
-        with self._env(HOME=self.root):
-            out = subprocess.run(
-                [sys.executable, "-c", code], capture_output=True, text=True, check=True,
-                env=dict(os.environ),
-            ).stdout.strip()
-        self.assertTrue(os.path.isdir(out), out)
-        return out
-
-    def test_dead_owner_dir_is_swept(self):
-        dead = self._dead_owner_dir()
-        # creating the next dir (either prefix) already sweeps the first
-        dead2 = self._dead_owner_dir("sglang-diffusion-metrics-")
-        self.assertFalse(os.path.exists(dead))
-        self.assertEqual(prometheus_dir.sweep_stale(self._parent()), 1)
-        self.assertFalse(os.path.exists(dead2))
-
-    def test_new_server_sweeps_on_create(self):
-        dead = self._dead_owner_dir()
-        with self._env(HOME=self.root):
-            live = prometheus_dir.make_default_multiproc_dir("sglang-prometheus-")
-        try:
-            self.assertFalse(os.path.exists(dead))
-            self.assertTrue(os.path.isdir(live.name))
-        finally:
-            live.cleanup()
-
-    def test_live_owner_in_other_process_is_kept(self):
-        code = (
-            "import sys; from sglang.srt.utils import prometheus_dir as p;"
-            "t = p.make_default_multiproc_dir('sglang-prometheus-');"
-            "print(t.name, flush=True); sys.stdin.read()"
-        )
-        with self._env(HOME=self.root):
-            proc = subprocess.Popen(
-                [sys.executable, "-c", code], stdin=subprocess.PIPE,
-                stdout=subprocess.PIPE, text=True, env=dict(os.environ),
-            )
-        try:
-            live = proc.stdout.readline().strip()
-            self.assertEqual(prometheus_dir.sweep_stale(self._parent()), 0)
-            self.assertTrue(os.path.isdir(live))
-        finally:
-            proc.stdin.close()
-            proc.wait(timeout=30)
-
-    def test_unlocked_young_dir_kept_old_removed(self):
-        parent = self._parent()
-        os.makedirs(parent)
-        young = os.path.join(parent, "sglang-prometheus-young")
-        old = os.path.join(parent, "sglang-prometheus-old")
-        os.mkdir(young)
-        os.mkdir(old)
-        past = time.time() - prometheus_dir.UNLOCKED_GRACE_S - 60
-        os.utime(old, (past, past))
-        self.assertEqual(prometheus_dir.sweep_stale(parent), 1)
-        self.assertTrue(os.path.isdir(young))
-        self.assertFalse(os.path.exists(old))
-
-    def test_sweep_ignores_foreign_names_and_symlinks(self):
-        parent = self._parent()
-        os.makedirs(parent)
-        other = os.path.join(parent, "not-ours")
-        os.mkdir(other)
-        target = os.path.join(self.root, "target")
-        os.mkdir(target)
-        link = os.path.join(parent, "sglang-prometheus-link")
-        os.symlink(target, link)
-        past = time.time() - prometheus_dir.UNLOCKED_GRACE_S - 60
-        os.utime(other, (past, past))
-        self.assertEqual(prometheus_dir.sweep_stale(parent), 0)
-        self.assertTrue(os.path.isdir(other))
-        self.assertTrue(os.path.isdir(target))
-
-    def test_sweep_missing_parent_never_raises(self):
-        self.assertEqual(prometheus_dir.sweep_stale(os.path.join(self.root, "absent")), 0)
+            try:
+                self.assertEqual(os.environ["PROMETHEUS_MULTIPROC_DIR"], user)
+                self.assertEqual(
+                    os.path.dirname(common.prometheus_multiproc_dir.name), user
+                )
+            finally:
+                common.prometheus_multiproc_dir.cleanup()
 
 
 if __name__ == "__main__":
